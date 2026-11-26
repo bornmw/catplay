@@ -353,7 +353,7 @@ fn validate_caps() -> Result<(), String> {
     // verify the real numbers end-to-end).
     for e in [5u32, 10] {
         let meters = 3200u32.saturating_sub(e * 50);
-        match crate::nav_combo::format_combo("Exit 30", meters) {
+        match crate::nav_combo::format_combo(meters, Some("Exit 30"), None) {
             Some(combo) if combo.chars().count() <= A6_MAX_AFTER_MANEUVER_ROAD => {}
             Some(combo) => return Err(format!("combo '{combo}' ({meters} m) exceeds A6 cap {A6_MAX_AFTER_MANEUVER_ROAD}")),
             None => return Err(format!("combo does not fit at {meters} m — Stage A would lose the exit")),
