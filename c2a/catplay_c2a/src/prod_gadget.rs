@@ -9,8 +9,8 @@ use catplay_carplay::{
     carplay_tx::{AirPlayTransmitterImpl, AirPlayTransmitterSessionError, TeardownGuard},
 };
 use catplay_carplay_rx_gadget::{
-    CarPlayWirelessGadget, CarPlayWirelessGadgetError, CarPlayWirelessGadgetState, RouteGuidanceEvent,
-    RouteGuidanceResub, RouteGuidanceSink,
+    CarPlaySessionIdentity, CarPlayWirelessGadget, CarPlayWirelessGadgetError, CarPlayWirelessGadgetState,
+    RouteGuidanceEvent, RouteGuidanceResub, RouteGuidanceSink,
 };
 use catplay_carplay_tx_gadget::client::{CarPlayUsbClientGadget, CarPlayUsbClientGadgetError, CarPlayUsbClientGadgetStatus};
 use catplay_carplay_tx_gadget::nav_outbox::NavOutbox;
@@ -23,7 +23,7 @@ use catplay_util::{
 use log::{debug, error, info};
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp};
+use crate::proxy_rpc::{CarManager, CarPlayRxSession, RxSessionConfig, TxAdapter, TxAdapterOp};
 
 pub struct ProdGadgetConfig {
     pub homekit_rx: HomekitStorageRef,
@@ -217,6 +217,30 @@ impl Reconcilable for ProdGadget {
         let rg_resub = RouteGuidanceResub::new();
 
         if self.rx.is_none() {
+            // Wi-Fi iAP2 session (IApChannel) config — the authoritative
+            // CSM peer once the BT iAP2 link is torn down at the
+            // BT->Wi-Fi migration. Same stable accessory identity as the
+            // BT session, but Wi-appropriate transport fields: no BT MAC
+            // (no BT transport component), no USB iface.
+            let rx_cfg = RxSessionConfig {
+                mfi: self.cfg.mfi.clone(),
+                identity: CarPlaySessionIdentity {
+                    display_name: self.cfg.bt_name.clone(),
+                    ncm_iface: None,
+                    bt_mac: None,
+                    wifi_ssid: Some(self.cfg.ssid.clone()),
+                    wifi_passphrase: Some(self.cfg.passphrase.clone()),
+                    wifi_is_wpa: self.cfg.wpa,
+                    wifi_channel: self.cfg.channel,
+                    is_usb_transport: false,
+                    has_gps: true,
+                    wants_now_playing: false,
+                    ..CarPlaySessionIdentity::default()
+                },
+                rg_sink: Some(RouteGuidanceSink::new(rg_tx.clone())),
+                rg_resub: Some(rg_resub.clone()),
+            };
+
             self.rx.replace(CarPlayWirelessGadget::new(
                 self.cfg.homekit_rx.clone(),
                 self.cfg.mfi.clone(),
@@ -233,6 +257,7 @@ impl Reconcilable for ProdGadget {
                 Some(rg_resub.clone()),
                 {
                     let car = self.last_tx.clone();
+                    let rx_cfg = rx_cfg.clone();
 
                     move || {
                         let Some(car) = car.lock().unwrap().clone() else {
@@ -240,7 +265,7 @@ impl Reconcilable for ProdGadget {
                         };
 
                         let sess = TxAdapter::new(car.proxy_tx.clone());
-                        CarPlayRxSession::new(sess)
+                        CarPlayRxSession::new(sess, Some(rx_cfg.clone()))
                     }
                 },
             ));

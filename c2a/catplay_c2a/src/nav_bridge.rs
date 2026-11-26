@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use catplay_carplay_rx_gadget::RouteGuidanceEvent;
+use catplay_carplay_rx_gadget::{RouteGuidanceEvent, RouteGuidanceEventKind};
 use catplay_carplay_tx_gadget::nav_outbox::NavOutbox;
 use catplay_csm::msg::{
     LaneGuidanceInformation, RouteGuidanceManeuverInformation, RouteGuidanceState, RouteGuidanceUpdate,
@@ -101,6 +101,12 @@ struct Guidance {
 
     last_tx_gen: u32,
     tx_ready: bool,
+    /// The RX CSM session that most recently produced route state.
+    /// Wireless CarPlay runs two sessions (BT bootstrap, then Wi-Fi
+    /// iAP2-over-AirPlay); a Disconnected from a superseded session
+    /// (BT teardown after the Wi-Fi session took over) must NOT clear
+    /// state produced by the live one.
+    last_active_session: Option<u32>,
 }
 
 impl Guidance {
@@ -115,7 +121,15 @@ impl Guidance {
             last_sent_index: None,
             last_tx_gen: 0,
             tx_ready: false,
+            last_active_session: None,
         }
+    }
+
+    /// Stamps the session that produced the event (called for every
+    /// data event). The session id is monotonic per process, so
+    /// "latest data wins" is simply the last stamp seen.
+    fn mark_active_session(&mut self, session_id: u32) {
+        self.last_active_session = Some(session_id);
     }
 
     /// First index of the latest 0x5201's current-maneuver list.
@@ -143,6 +157,7 @@ impl Guidance {
         self.maneuvers.clear();
         self.last_combo = None;
         self.last_sent_index = None;
+        self.last_active_session = None;
     }
 
     /// Outbox generation tracking + TX readiness gate.
@@ -340,7 +355,18 @@ impl Guidance {
     /// iPhone stream gone (0x5203 stop or RX session teardown): clear
     /// state; if the A6 is still subscribed, clear the HUD with the
     /// proven clean stop.
-    fn on_disconnected(&mut self, outbox: &NavOutbox) {
+    fn on_disconnected(&mut self, session_id: u32, outbox: &NavOutbox) {
+        // Gated clear: only the session that produced the current route
+        // state may wipe it. A superseded session (e.g. the BT bootstrap
+        // link dying ~2 s after the Wi-Fi iAP2 session became live) must
+        // not kill the live route.
+        if self.last_active_session != Some(session_id) {
+            info!(
+                "RG_SESSION_SUPERSEDED: session {session_id} gone (active={:?}) — route state kept",
+                self.last_active_session
+            );
+            return;
+        }
         self.sync_tx(outbox);
         if self.active {
             info!("RG_ROUTE_END: iPhone stream gone (0x5203 / session teardown) — state cleared");
@@ -405,10 +431,21 @@ pub fn spawn(mut events: mpsc::UnboundedReceiver<RouteGuidanceEvent>, outbox: Ar
         loop {
             tokio::select! {
                 event = events.next() => match event {
-                    Some(RouteGuidanceEvent::Update(u)) => g.on_update(u, &outbox),
-                    Some(RouteGuidanceEvent::Maneuver(m)) => g.on_maneuver(m, &outbox),
-                    Some(RouteGuidanceEvent::Lanes(l)) => g.on_lanes(l, &outbox),
-                    Some(RouteGuidanceEvent::Disconnected) => g.on_disconnected(&outbox),
+                    Some(RouteGuidanceEvent { session_id, kind }) => match kind {
+                        RouteGuidanceEventKind::Update(u) => {
+                            g.mark_active_session(session_id);
+                            g.on_update(u, &outbox);
+                        }
+                        RouteGuidanceEventKind::Maneuver(m) => {
+                            g.mark_active_session(session_id);
+                            g.on_maneuver(m, &outbox);
+                        }
+                        RouteGuidanceEventKind::Lanes(l) => {
+                            g.mark_active_session(session_id);
+                            g.on_lanes(l, &outbox);
+                        }
+                        RouteGuidanceEventKind::Disconnected => g.on_disconnected(session_id, &outbox),
+                    },
                     None => {
                         info!("RG_BRIDGE_STOP: RX event channel closed — bridge exiting");
                         break;

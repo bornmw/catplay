@@ -16,7 +16,7 @@ use catplay_util::{ArcBox, AsyncShutdown, EventReconciler, EventSleeper, Reconci
 use log::{debug, error, info, trace};
 use macaddr::MacAddr6;
 
-use crate::{CarPlayServerSession, CarPlaySessionIdentity};
+use crate::{CarPlayServerSession, CarPlaySessionIdentity, RgTransport};
 
 /// CarPlay HeadUnit (USB)
 pub struct CarPlayUsbGadget<T: AirPlayReceiverSink> {
@@ -232,7 +232,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayUsbGadget<T> {
                     };
 
                     // Phase 1: no route-guidance bridge on the wired path.
-                    CarPlayServerSession::new(mfi.clone(), identity, None, None).0
+                    CarPlayServerSession::new(mfi.clone(), identity, None, None, RgTransport::Usb).0
                 })
                 .map_err(LocalError::StartingGadget)?;
                 self.usb_gadget.replace(gadget_hu);

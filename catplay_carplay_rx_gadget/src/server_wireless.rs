@@ -18,7 +18,7 @@ use catplay_util::{
 use log::{debug, error, info, trace, warn};
 use macaddr::MacAddr6;
 
-use crate::{CarPlayServerSession, CarPlaySessionIdentity, RouteGuidanceResub, RouteGuidanceSink};
+use crate::{CarPlayServerSession, CarPlaySessionIdentity, RgTransport, RouteGuidanceResub, RouteGuidanceSink};
 
 /// CarPlay HeadUnit (Wireless)
 pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
@@ -357,7 +357,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     ..CarPlaySessionIdentity::default()
                 };
 
-                let cb = move || CarPlayServerSession::new(mfi.clone(), identity.clone(), rg_sink.clone(), rg_resub.clone()).0;
+                let cb = move || CarPlayServerSession::new(mfi.clone(), identity.clone(), rg_sink.clone(), rg_resub.clone(), RgTransport::Bluetooth).0;
                 let mut mgr = BluetoothManager::new(false, true, true, hci, cb);
                 mgr.start()
                     .await

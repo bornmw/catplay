@@ -29,6 +29,28 @@ const BOOT_RX_MAX: u32 = 200;
 /// histogram (`RG_RX_TRAFFIC`) — one bounded line per interval.
 const RX_TRAFFIC_FLUSH_SECS: u64 = 30;
 
+/// Which iAP2 transport a CSM session runs on — tags the RG log markers
+/// (`[BT]` / `[WIFI]`) so the bootstrap (BT) and the authoritative
+/// (Wi-Fi iAP2-over-AirPlay) sessions are distinguishable in the logs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RgTransport {
+    Bluetooth,
+    AirPlay,
+    Usb,
+}
+
+impl RgTransport {
+    pub fn tag(self) -> &'static str {
+        match self {
+            RgTransport::Bluetooth => "BT",
+            RgTransport::AirPlay => "WIFI",
+            RgTransport::Usb => "USB",
+        }
+    }
+}
+
+static RG_SESSION_ID: AtomicU32 = AtomicU32::new(0);
+
 /// Phase 1: the RouteGuidanceDisplayComponent identifier we declare to the
 /// iPhone (dongle-as-car). The bridge remaps it to the A6's id explicitly
 /// (never by assumption).
@@ -57,6 +79,10 @@ pub struct CarPlayServerSession {
 
     // Phase 1: route-guidance bridge feed (None = not wired, events dropped).
     rg_sink: Option<RouteGuidanceSink>,
+    /// Unique id of this CSM session (tags its RG events + log markers).
+    session_id: u32,
+    /// Transport tag for the RG log markers ([BT] / [WIFI] / [USB]).
+    rg_tag: &'static str,
     /// Device accepted our identification — the 0x5200 route-guidance
     /// request is only sent after this (mirrors the A6's bootstrap order).
     id_accepted: bool,
@@ -171,16 +197,29 @@ pub enum CarPlayServerSessionEventRx {
 /// Route-guidance packets received FROM the real iPhone (Phase 1 bridge
 /// input). The dongle-as-car side declares a RouteGuidanceDisplayComponent,
 /// so the iPhone streams these once it starts a route.
+///
+/// Tagged with the producing session's id: wireless CarPlay runs TWO CSM
+/// sessions (BT bootstrap, then Wi-Fi iAP2-over-AirPlay as the
+/// authoritative one). A Disconnected from a SUPERSEDED session (e.g. the
+/// BT teardown after the Wi-Fi session took over) must NOT clear route
+/// state produced by the authoritative session.
 #[derive(Debug, Clone)]
-pub enum RouteGuidanceEvent {
+pub struct RouteGuidanceEvent {
+    pub session_id: u32,
+    pub kind: RouteGuidanceEventKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum RouteGuidanceEventKind {
     /// 0x5201 — live route state (distance to next maneuver, active index).
     Update(RouteGuidanceUpdate),
     /// 0x5202 — maneuver metadata (exit_info, road name, geometry).
     Maneuver(RouteGuidanceManeuverInformation),
     /// 0x5204 — lane guidance.
     Lanes(LaneGuidanceInformation),
-    /// The RX session went away (pipe torn down): the bridge must clear
-    /// all route state and stop emitting.
+    /// The RX session went away (pipe torn down): the bridge clears all
+    /// route state and stops emitting — but only when the session that
+    /// died is the one that produced the state (see RouteGuidanceEvent).
     Disconnected,
 }
 
@@ -196,11 +235,11 @@ impl RouteGuidanceSink {
         Self { tx }
     }
 
-    pub fn push(&self, event: RouteGuidanceEvent) {
-        // Non-blocking and infallible (unbounded channel): the bridge is
-        // the sole consumer; a slow bridge only grows the queue, it can
-        // never stall the CSM callback.
-        let _ = self.tx.unbounded_send(event);
+    /// Push a session-tagged event. Non-blocking and infallible
+    /// (unbounded channel): the bridge is the sole consumer; a slow
+    /// bridge only grows the queue, it can never stall the CSM callback.
+    pub fn push(&self, session_id: u32, kind: RouteGuidanceEventKind) {
+        let _ = self.tx.unbounded_send(RouteGuidanceEvent { session_id, kind });
     }
 }
 
@@ -345,6 +384,7 @@ impl CarPlayServerSession {
         identity: CarPlaySessionIdentity,
         rg_sink: Option<RouteGuidanceSink>,
         rg_resub: Option<RouteGuidanceResub>,
+        transport: RgTransport,
     ) -> (
         Self,
         mpsc::UnboundedSender<CarPlayServerSessionEventRx>,
@@ -360,6 +400,8 @@ impl CarPlayServerSession {
                 id: Self::id(&identity),
                 wifi: Self::wifi(&identity),
                 identity,
+                session_id: RG_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+                rg_tag: transport.tag(),
                 now_playing: None,
                 now_playing_summary: NowPlayingSummary::default(),
                 now_playing_next_cover_art: None,
@@ -384,11 +426,13 @@ impl CarPlayServerSession {
         )
     }
 
-    /// Pipe teardown: the bridge must clear all route state and stop
-    /// emitting (the iPhone stream is gone with this session).
+    /// Pipe teardown: the bridge clears route state ONLY if this session
+    /// is the one that produced it (session-tagged Disconnected — a
+    /// superseded BT session dying after the Wi-Fi session took over
+    /// must not wipe the live route state).
     fn drop_session(&mut self) {
         if let Some(sink) = &self.rg_sink {
-            sink.push(RouteGuidanceEvent::Disconnected);
+            sink.push(self.session_id, RouteGuidanceEventKind::Disconnected);
         }
     }
 
@@ -398,7 +442,7 @@ impl CarPlayServerSession {
     fn mark_rg_ready(&self) {
         if self.id_accepted && self.auth_succeeded && !self.rg_ready.load(Ordering::Relaxed) {
             self.rg_ready.store(true, Ordering::Relaxed);
-            info!("RG_RX_RESUB_READY: id_accepted=true auth_succeeded=true — 0x5200 resubscribe armed");
+            info!("RG_RX_RESUB_READY[{}]: id_accepted=true auth_succeeded=true — 0x5200 resubscribe armed", self.rg_tag);
         }
     }
 
@@ -422,7 +466,8 @@ impl CarPlayServerSession {
         })?;
         self.rg_requested = true;
         info!(
-            "RG_RX_5200_SENT @ {:?}: requested route guidance updates from iPhone (component {RG_COMPONENT_ID}, exit_info=Yes)",
+            "RG_RX_5200_SENT[{}] @ {:?}: requested route guidance updates from iPhone (component {RG_COMPONENT_ID}, exit_info=Yes)",
+            self.rg_tag,
             Instant::now() - self.start
         );
         Ok(())
@@ -645,6 +690,10 @@ impl Drop for CarPlayServerSession {
 #[async_trait]
 impl CsmSession for CarPlayServerSession {
     async fn start(&mut self, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+        info!(
+            "RG_RX_SESSION_OPEN[{}] session_id={}: CSM session live on this iAP2 transport",
+            self.rg_tag, self.session_id
+        );
         // Phase 1 diagnostic: resubscribe watcher — re-sends 0x5200 on
         // trigger (one-shot `rg-resubscribe` command). Runs independent
         // of INCOMING traffic, so it works even when the iPhone is
@@ -654,10 +703,12 @@ impl CsmSession for CarPlayServerSession {
             let mut rx = rg_resub.session_channel();
             let handle = handle.clone();
             let ready = self.rg_ready.clone();
+            let tag = self.rg_tag;
+            let session_id = self.session_id;
             tokio::spawn(async move {
                 while let Some(()) = rx.next().await {
                     if !ready.load(Ordering::Relaxed) {
-                        warn!("RG_RX_5200_RESUB: ignored — identification/auth not complete");
+                        warn!("RG_RX_5200_RESUB[{tag}]: ignored — identification/auth not complete");
                         continue;
                     }
                     match handle.send(&StartRouteGuidanceUpdates {
@@ -668,8 +719,8 @@ impl CsmSession for CarPlayServerSession {
                         destination_time_zone_offset_minutes: CsmFlag::No,
                         ev_charge_info: CsmFlag::No,
                     }) {
-                        Ok(()) => info!("RG_RX_5200_RESUB: re-sent 0x5200 route-guidance request to iPhone (enqueued)"),
-                        Err(err) => warn!("RG_RX_5200_RESUB: send failed: {err}"),
+                        Ok(()) => info!("RG_RX_5200_RESUB[{tag}] session_id={session_id}: re-sent 0x5200 route-guidance request to iPhone (enqueued)"),
+                        Err(err) => warn!("RG_RX_5200_RESUB[{tag}]: send failed: {err}"),
                     }
                 }
             });
@@ -683,6 +734,8 @@ impl CsmSession for CarPlayServerSession {
         {
             let traffic = self.rx_traffic.clone();
             let total = self.rx_traffic_total.clone();
+            let tag = self.rg_tag;
+            let session_id = self.session_id;
             self.rg_flush_task = Some(spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(RX_TRAFFIC_FLUSH_SECS));
                 loop {
@@ -698,7 +751,7 @@ impl CsmSession for CarPlayServerSession {
                         (summary, count)
                     };
                     if count > 0 {
-                        info!("RG_RX_TRAFFIC: {summary} ({count} pkts since last flush)");
+                        info!("RG_RX_TRAFFIC[{tag}] session_id={session_id}: {summary} ({count} pkts since last flush)");
                         traffic.lock().unwrap().clear();
                         total.store(0, Ordering::Relaxed);
                     }
@@ -769,7 +822,9 @@ impl CsmSession for CarPlayServerSession {
 
         if let Some(u) = packet.cast::<RouteGuidanceUpdate>() {
             info!(
-                "RG_RX_5201 @ {:?}: state={:?} current_list={:?} total={:?} source={:?}",
+                "RG_RX_5201[{}] session_id={} @ {:?}: state={:?} current_list={:?} total={:?} source={:?}",
+                self.rg_tag,
+                self.session_id,
                 since,
                 u.route_guidance_state,
                 u.route_guidance_maneuver_current_list,
@@ -778,31 +833,31 @@ impl CsmSession for CarPlayServerSession {
             );
             // Phase 1: feed the bridge (live distance + route state).
             if let Some(sink) = &self.rg_sink {
-                sink.push(RouteGuidanceEvent::Update(u.clone()));
+                sink.push(self.session_id, RouteGuidanceEventKind::Update(u.clone()));
             }
         }
         if let Some(m) = packet.cast::<RouteGuidanceManeuverInformation>() {
             info!(
-                "RG_RX_5202 @ {:?}: index={} type={:?} after_road={:?} dist_m={:?} exit_info={:?}",
-                since, m.index, m.maneuver_type, m.after_maneuver_road_name, m.distance_between_maneuver, m.exit_info
+                "RG_RX_5202[{}] session_id={} @ {:?}: index={} type={:?} after_road={:?} dist_m={:?} exit_info={:?}",
+                self.rg_tag, self.session_id, since, m.index, m.maneuver_type, m.after_maneuver_road_name, m.distance_between_maneuver, m.exit_info
             );
             // Phase 1: feed the bridge (maneuver metadata incl. exit_info).
             if let Some(sink) = &self.rg_sink {
-                sink.push(RouteGuidanceEvent::Maneuver(m.clone()));
+                sink.push(self.session_id, RouteGuidanceEventKind::Maneuver(m.clone()));
             }
         }
         if packet.cast::<StopRouteGuidanceUpdates>().is_some() {
-            info!("RG_RX_5203 @ {:?}: iPhone stopped route guidance updates", since);
+            info!("RG_RX_5203[{}] session_id={} @ {:?}: iPhone stopped route guidance updates", self.rg_tag, self.session_id, since);
             // Phase 1: route ended upstream — the bridge clears state.
             if let Some(sink) = &self.rg_sink {
-                sink.push(RouteGuidanceEvent::Disconnected);
+                sink.push(self.session_id, RouteGuidanceEventKind::Disconnected);
             }
         }
         if let Some(l) = packet.cast::<LaneGuidanceInformation>() {
-            info!("RG_RX_5204 @ {:?}: index={} lanes={}", since, l.lane_guidance_index, l.lane_information.len());
+            info!("RG_RX_5204[{}] session_id={} @ {:?}: index={} lanes={}", self.rg_tag, self.session_id, since, l.lane_guidance_index, l.lane_information.len());
             // Phase 1: feed the bridge (lane guidance, pass-through).
             if let Some(sink) = &self.rg_sink {
-                sink.push(RouteGuidanceEvent::Lanes(l.clone()));
+                sink.push(self.session_id, RouteGuidanceEventKind::Lanes(l.clone()));
             }
         }
 
