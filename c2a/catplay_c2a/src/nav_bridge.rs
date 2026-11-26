@@ -4,12 +4,16 @@
 //! Single consumer task; owns all route state (single-threaded runtime,
 //! no locking beyond the outbox's own state mutex).
 //!
-//! HUD combo (the project goal, v2): `after_maneuver_road_name` is
-//! replaced with `"<dist> <label>"` — distance FIRST, exit label or
-//! street name after ("500ft Exit 30", "250ft Lincoln Pl", miles +
-//! step cadence, see [`crate::nav_combo`]). The distance refreshes when
-//! it crosses into a new display step band (50ft ... >200mi), checked
-//! on a 5 s cadence, and immediately on every genuine maneuver change.
+//! HUD combo (the project goal, v3): `after_maneuver_road_name` is
+//! replaced with `"<label> <dist>"` — the street/exit label renders as
+//! usual, the distance appended as a RIGHT-ALIGNED suffix
+//! ("Lincoln Pl     200ft", "Ext 30         200ft"; over the 20-char
+//! cap the label is cut and the distance follows with one space:
+//! "A Very Long Pla 50ft"; see [`crate::nav_combo`]). The displayed
+//! distance is the STEP BAND VALUE (stable between repaints). The
+//! combo refreshes when the distance crosses into a new display step
+//! band (25ft ... >200mi, 43 bands), checked on a 5 s cadence, and
+//! immediately on every genuine maneuver change.
 //!
 //! Synthetic TX index (the A6's cache identity): the A6 repaints ONLY
 //! on a fresh 0x5202 index and rejects any index it has seen (evicted
@@ -765,16 +769,20 @@ mod tests {
     #[test]
     fn combo_or_plain_prefers_combo_with_fresh_distance() {
         let m = maneuver(0, Some("I-87 North"), Some("Exit 30"));
-        // Fresh distance: combo (distance first, exit label).
+        // Fresh distance: combo (label first, right-aligned band
+        // token — 3210 m is in the 2mi band).
         assert_eq!(
             combo_or_plain(&m, Some(3210)),
-            "2.0mi Ext 30"
+            "Ext 30           2mi"
         );
         // No distance sample: plain street name.
         assert_eq!(combo_or_plain(&m, None), "I-87 North");
-        // No street name at all: empty (the A6 keeps its display).
+        // No street name at all: the right-aligned band token alone.
         let m2 = maneuver(0, None, None);
-        assert_eq!(combo_or_plain(&m2, Some(3210)), "");
+        assert_eq!(
+            combo_or_plain(&m2, Some(3210)),
+            format!("{:>width$}", "2mi", width = 20)
+        );
     }
 
     #[test]
@@ -818,13 +826,14 @@ mod tests {
         g.epoch = 1;
 
         // Maneuver 0 "Main St" becomes current at 320 m:
-        // paint tx_index=0 with "1050ft Main St".
+        // paint tx_index=0 with "Main St        0.2mi" (320 m is in
+        // the 0.2mi band).
         g.on_maneuver(maneuver(0, Some("Main St"), None), &outbox);
         g.on_update(update(vec![0], 320), &outbox);
         assert_eq!(
             *sent.lock().unwrap(),
             vec![
-                Sent::Maneuver { index: 0, name: Some("1050ft Main St".into()) },
+                Sent::Maneuver { index: 0, name: Some("Main St        0.2mi".into()) },
                 Sent::Update { cur: Some(0), total: Some(1) },
             ]
         );
@@ -838,7 +847,7 @@ mod tests {
         g.on_update(update(vec![1], 320), &outbox);
         let s = sent.lock().unwrap();
         assert_eq!(s.len(), 4);
-        assert_eq!(s[2], Sent::Maneuver { index: 1, name: Some("1050ft Main St".into()) });
+        assert_eq!(s[2], Sent::Maneuver { index: 1, name: Some("Main St        0.2mi".into()) });
         assert_eq!(s[3], Sent::Update { cur: Some(1), total: Some(1) });
         drop(s);
         assert_eq!(g.tx_painted, Some(1));
@@ -858,11 +867,11 @@ mod tests {
         g.epoch = 1;
 
         g.on_maneuver(maneuver(0, Some("Elm St"), None), &outbox);
-        g.on_update(update(vec![0], 300), &outbox); // band 4 (0.5mi band)
+        g.on_update(update(vec![0], 300), &outbox); // band 7 (0.2mi band)
         assert_eq!(sent.lock().unwrap().len(), 2);
         assert_eq!(g.last_step, Some(distance_step(300)));
 
-        // Same band (250 m, still < 804.672): no repaint, no index burn.
+        // Same band (250 m, still < 321.8688): no repaint, no index burn.
         g.distance = Some(sample(250, 0, 1));
         g.on_tick(&outbox);
         assert_eq!(sent.lock().unwrap().len(), 2);
@@ -873,7 +882,7 @@ mod tests {
         g.on_tick(&outbox);
         let s = sent.lock().unwrap();
         assert_eq!(s.len(), 4);
-        assert_eq!(s[2], Sent::Maneuver { index: 1, name: Some("459ft Elm St".into()) });
+        assert_eq!(s[2], Sent::Maneuver { index: 1, name: Some("Elm St         500ft".into()) });
         assert_eq!(s[3], Sent::Update { cur: Some(1), total: Some(1) });
         drop(s);
         assert_eq!(g.tx_painted, Some(1));
@@ -902,7 +911,7 @@ mod tests {
         let s = sent.lock().unwrap();
         assert_eq!(s.len(), 6);
         assert_eq!(s[2], Sent::Update { cur: Some(0), total: Some(7) }); // flush pass-through
-        assert_eq!(s[3], Sent::Maneuver { index: 0, name: Some("984ft Elm St".into()) });
+        assert_eq!(s[3], Sent::Maneuver { index: 0, name: Some("Elm St         0.2mi".into()) });
         assert_eq!(s[4], Sent::Update { cur: Some(0), total: Some(1) }); // companion
         drop(s);
         assert_eq!(g.tx_painted, Some(0));
