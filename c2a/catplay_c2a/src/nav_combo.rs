@@ -3,58 +3,63 @@
 //! The A6 renders `after_maneuver_road_name` VERBATIM (any literal
 //! string; the de/km locale does not normalize it — confirmed in-car).
 //!
-//! Format (v3): `"<label> <dist>"` — the street/exit label renders as
-//! usual, the distance is appended as a RIGHT-ALIGNED suffix
+//! Format (v4): `"<label> <dist>"` — the street/exit label renders as
+//! usual, the distance appended as a RIGHT-ALIGNED suffix
 //! (space-padded to the 20-char field): "Lincoln Pl     200ft". When
 //! the label does not fit, it is cut from the right and the distance
 //! follows with ONE space: "A Very Long Pla 50ft".
 //!
-//! The displayed distance is the STEP BAND VALUE, not the actual
-//! distance: "0.3mi" while in the 0.3mi band, "200ft" in the 200ft
-//! band — stable between repaints.
+//! The displayed distance is the band's LOWER BOUND — "1mi" in the
+//! [1mi, 1.1mi) bracket, "200ft" in [200ft, 300ft) — stable between
+//! repaints. Band 0 ([0, 5ft)) has no suffix: the plain street name.
 
 pub const HUD_MAX: usize = 20;
 
-/// Display step bands — strictly ordered upper bounds in meters. Band i
-/// covers [bounds[i-1], bounds[i]); band 0 covers [0, bounds[0]).
-/// 43 bands: 25ft … 500ft, 0.2mi … 0.9mi, 1mi … 20mi,
-/// >20mi, >30mi, >40mi, >50mi, >75mi, >100mi, >150mi, >200mi.
-const STEP_BOUNDS: [f64; 43] = [
-    7.62, 15.24, 30.48, 60.96, 91.44, 121.92, 152.4,
-    321.8688, 482.8032, 643.7376, 804.672, 965.6064, 1126.5408, 1287.4752, 1448.4096,
-    1609.344, 3218.688, 4828.032, 6437.376, 8046.72, 9656.064, 11265.408, 12874.752,
-    14484.096, 16093.44, 17702.784, 19312.128, 20921.472, 22530.816, 24140.16,
-    25749.504, 27358.848, 28968.192, 30577.536, 32186.88, 48280.32, 64373.76,
-    80467.2, 120700.8, 160934.4, 241401.6, 321868.8, f64::MAX,
+/// Display step bands — strictly ordered LOWER bounds in meters.
+/// Band 0 = [0, LOWER_BOUNDS[0]) — no distance suffix (plain street
+/// name). Band i (1..=52) = [LOWER_BOUNDS[i-1], LOWER_BOUNDS[i]) and
+/// displays LOWER_BOUNDS[i-1]; the last band [200mi, inf) displays
+/// ">200mi".
+const LOWER_BOUNDS: [f64; 52] = [
+    1.524, 7.62, 15.24, 30.48, 60.96, 91.44, 121.92, 152.4,
+    321.8688, 482.8032, 643.7376, 804.672, 965.6064, 1126.5408, 1287.4752,
+    1448.4096, 1609.344, 1770.2784, 1931.2128, 2092.1472, 2253.0816,
+    2414.016, 2574.9504, 2735.8848, 2896.8192, 3057.7536, 3218.688,
+    4828.032, 6437.376, 8046.72, 9656.064, 11265.408, 12874.752, 14484.096,
+    16093.44, 17702.784, 19312.128, 20921.472, 22530.816, 24140.16,
+    25749.504, 27358.848, 28968.192, 30577.536, 32186.88, 48280.32,
+    64373.76, 80467.2, 120700.8, 160934.4, 241401.6, 321868.8,
 ];
 
-/// The HUD token for each band (same order as `STEP_BOUNDS`).
-const BAND_TOKENS: [&str; 43] = [
-    "25ft", "50ft", "100ft", "200ft", "300ft", "400ft", "500ft",
+/// The HUD token for each band (band 1..=52, index = band - 1): the
+/// band's LOWER bound.
+const BAND_TOKENS: [&str; 52] = [
+    "5ft", "25ft", "50ft", "100ft", "200ft", "300ft", "400ft", "500ft",
     "0.2mi", "0.3mi", "0.4mi", "0.5mi", "0.6mi", "0.7mi", "0.8mi", "0.9mi",
-    "1mi", "2mi", "3mi", "4mi", "5mi", "6mi", "7mi", "8mi", "9mi", "10mi",
-    "11mi", "12mi", "13mi", "14mi", "15mi", "16mi", "17mi", "18mi", "19mi",
-    "20mi", ">20mi", ">30mi", ">40mi", ">50mi", ">75mi", ">100mi", ">150mi",
+    "1mi", "1.1mi", "1.2mi", "1.3mi", "1.4mi", "1.5mi", "1.6mi", "1.7mi",
+    "1.8mi", "1.9mi", "2mi", "3mi", "4mi", "5mi", "6mi", "7mi", "8mi", "9mi",
+    "10mi", "11mi", "12mi", "13mi", "14mi", "15mi", "16mi", "17mi", "18mi",
+    "19mi", ">20mi", ">30mi", ">40mi", ">50mi", ">75mi", ">100mi", ">150mi",
     ">200mi",
 ];
 
-/// Step band id for a distance (0 = <25ft … 42 = >200mi). The bridge
-/// repaints (fresh TX index) only when the distance crosses into a new
-/// band.
+/// Step band id for a distance: 0 = [0, 5ft) (no suffix), band i
+/// (1..=52) = [LOWER_BOUNDS[i-1], LOWER_BOUNDS[i]). The bridge repaints
+/// (fresh TX index) only when the distance crosses into a new band.
 pub fn distance_step(meters: u32) -> u32 {
-    let m = meters as f64;
-    STEP_BOUNDS
-        .iter()
-        .position(|&b| m < b)
-        .unwrap_or(STEP_BOUNDS.len() - 1) as u32
+    LOWER_BOUNDS
+        .partition_point(|&b| b <= meters as f64) as u32
 }
 
-/// The distance token for the HUD: the STEP BAND VALUE (e.g. "250ft",
-/// "0.3mi", ">200mi") — stable between repaints. Shares the exact band
-/// lookup with `distance_step`, so the two can never disagree at a
-/// threshold.
-pub fn format_distance(meters: u32) -> String {
-    BAND_TOKENS[distance_step(meters) as usize].to_string()
+/// The distance token for the HUD: the band's LOWER BOUND (e.g. "1mi"
+/// in the [1mi, 1.1mi) bracket). Band 0 ([0, 5ft)) has no token — the
+/// caller keeps the plain road name. Shares the exact band lookup with
+/// `distance_step`, so the two can never disagree at a threshold.
+pub fn format_distance(meters: u32) -> Option<String> {
+    let band = distance_step(meters);
+    (1..=BAND_TOKENS.len() as u32)
+        .contains(&band)
+        .then(|| BAND_TOKENS[band as usize - 1].to_string())
 }
 
 /// Conservative exit-label normalization: the iPhone sends pre-formatted
@@ -85,19 +90,18 @@ fn is_exit_ident(tok: &str) -> bool {
 
 /// HUD combo: `"<label> <dist>"` — label first, distance as a
 /// right-aligned suffix, the full string exactly HUD_MAX chars:
-/// "Lincoln Pl     250ft". Over the cap: the label is cut from the
+/// "Lincoln Pl     200ft". Over the cap: the label is cut from the
 /// right (a trailing space left by the cut is trimmed, which may
 /// lengthen the gap to keep the 20-char invariant) and the distance
 /// follows with one space: "A Very Long Pla 50ft".
 ///
-/// Returns None when the distance is zero (route start — no "0ft"
-/// suffix; the caller keeps the plain road name). No label: the
-/// right-aligned distance token alone.
+/// Returns None when the distance is in band 0 ([0, 5ft) — includes
+/// meters == 0, the route start): no suffix, the caller keeps the
+/// plain road name. No label: the right-aligned distance token alone.
 pub fn format_combo(meters: u32, exit: Option<&str>, street: Option<&str>) -> Option<String> {
-    if meters == 0 {
+    let Some(dist) = format_distance(meters) else {
         return None;
-    }
-    let dist = format_distance(meters);
+    };
     let dist_len = dist.chars().count();
     let label = exit
         .map(format_exit_label)
@@ -123,129 +127,161 @@ mod tests {
 
     #[test]
     fn distance_formatting_band_tokens() {
-        // Wire distances are integer meters: the token switches at the
-        // first integer meter at/above each bound.
-        assert_eq!(format_distance(0), "25ft");
-        assert_eq!(format_distance(7), "25ft");
-        assert_eq!(format_distance(8), "50ft");
-        assert_eq!(format_distance(15), "50ft");
-        assert_eq!(format_distance(16), "100ft");
-        assert_eq!(format_distance(30), "100ft");
-        assert_eq!(format_distance(31), "200ft");
-        assert_eq!(format_distance(60), "200ft");
-        assert_eq!(format_distance(61), "300ft");
-        assert_eq!(format_distance(91), "300ft");
-        assert_eq!(format_distance(92), "400ft");
-        assert_eq!(format_distance(121), "400ft");
-        assert_eq!(format_distance(122), "500ft");
-        assert_eq!(format_distance(152), "500ft");
-        assert_eq!(format_distance(153), "0.2mi");
-        assert_eq!(format_distance(321), "0.2mi");
-        assert_eq!(format_distance(322), "0.3mi");
-        assert_eq!(format_distance(804), "0.5mi");
-        assert_eq!(format_distance(805), "0.6mi");
-        assert_eq!(format_distance(1609), "1mi");
-        assert_eq!(format_distance(1610), "2mi");
-        assert_eq!(format_distance(16093), "10mi");
-        assert_eq!(format_distance(16094), "11mi");
-        assert_eq!(format_distance(32186), "20mi");
-        assert_eq!(format_distance(32187), ">20mi");
-        assert_eq!(format_distance(48280), ">20mi");
-        assert_eq!(format_distance(48281), ">30mi");
-        assert_eq!(format_distance(321868), ">150mi");
-        assert_eq!(format_distance(321869), ">200mi");
-        assert_eq!(format_distance(u32::MAX), ">200mi");
+        // Wire distances are integer meters; the token switches at the
+        // first integer meter at/above each lower bound.
+        // Band 0: [0, 5ft) — no token (plain street name).
+        assert_eq!(format_distance(0), None);
+        assert_eq!(format_distance(1), None);
+        assert_eq!(format_distance(2), Some("5ft".into()));
+        assert_eq!(format_distance(7), Some("5ft".into()));
+        assert_eq!(format_distance(8), Some("25ft".into()));
+        assert_eq!(format_distance(15), Some("25ft".into()));
+        assert_eq!(format_distance(16), Some("50ft".into()));
+        assert_eq!(format_distance(30), Some("50ft".into()));
+        assert_eq!(format_distance(31), Some("100ft".into()));
+        assert_eq!(format_distance(60), Some("100ft".into()));
+        assert_eq!(format_distance(61), Some("200ft".into()));
+        assert_eq!(format_distance(91), Some("200ft".into()));
+        assert_eq!(format_distance(92), Some("300ft".into()));
+        assert_eq!(format_distance(121), Some("300ft".into()));
+        assert_eq!(format_distance(122), Some("400ft".into()));
+        assert_eq!(format_distance(152), Some("400ft".into()));
+        assert_eq!(format_distance(153), Some("500ft".into()));
+        assert_eq!(format_distance(321), Some("500ft".into()));
+        assert_eq!(format_distance(322), Some("0.2mi".into()));
+        assert_eq!(format_distance(804), Some("0.4mi".into()));
+        assert_eq!(format_distance(805), Some("0.5mi".into()));
+        assert_eq!(format_distance(1448), Some("0.8mi".into()));
+        assert_eq!(format_distance(1449), Some("0.9mi".into()));
+        assert_eq!(format_distance(1609), Some("0.9mi".into()));
+        assert_eq!(format_distance(1610), Some("1mi".into()));
+        assert_eq!(format_distance(1770), Some("1mi".into()));
+        assert_eq!(format_distance(1771), Some("1.1mi".into()));
+        assert_eq!(format_distance(3057), Some("1.8mi".into()));
+        assert_eq!(format_distance(3058), Some("1.9mi".into()));
+        assert_eq!(format_distance(3218), Some("1.9mi".into()));
+        assert_eq!(format_distance(3219), Some("2mi".into()));
+        assert_eq!(format_distance(30577), Some("18mi".into()));
+        assert_eq!(format_distance(30578), Some("19mi".into()));
+        assert_eq!(format_distance(32186), Some("19mi".into()));
+        assert_eq!(format_distance(32187), Some(">20mi".into()));
+        assert_eq!(format_distance(48280), Some(">20mi".into()));
+        assert_eq!(format_distance(48281), Some(">30mi".into()));
+        assert_eq!(format_distance(321868), Some(">150mi".into()));
+        assert_eq!(format_distance(321869), Some(">200mi".into()));
+        assert_eq!(format_distance(u32::MAX), Some(">200mi".into()));
     }
 
     #[test]
     fn step_boundaries() {
         // Integer meters on both sides of the thresholds.
-        assert_eq!(distance_step(0), 0); // <25ft
-        assert_eq!(distance_step(7), 0);
-        assert_eq!(distance_step(8), 1); // 50ft
-        assert_eq!(distance_step(152), 6); // 500ft band
-        assert_eq!(distance_step(153), 7); // 0.2mi band
-        assert_eq!(distance_step(321), 7);
-        assert_eq!(distance_step(322), 8); // 0.3mi
-        assert_eq!(distance_step(32186), 34); // 20mi band
-        assert_eq!(distance_step(32187), 35); // >20mi
-        assert_eq!(distance_step(321868), 41); // >150mi band
-        assert_eq!(distance_step(321869), 42); // >200mi
-        assert_eq!(distance_step(u32::MAX), 42);
+        assert_eq!(distance_step(0), 0); // band 0 (no suffix)
+        assert_eq!(distance_step(1), 0);
+        assert_eq!(distance_step(2), 1); // 5ft band
+        assert_eq!(distance_step(7), 1);
+        assert_eq!(distance_step(8), 2); // 25ft band
+        assert_eq!(distance_step(152), 7); // 400ft band
+        assert_eq!(distance_step(153), 8); // 500ft band
+        assert_eq!(distance_step(321), 8);
+        assert_eq!(distance_step(322), 9); // 0.2mi band
+        assert_eq!(distance_step(1448), 15); // 0.8mi band
+        assert_eq!(distance_step(1449), 16); // 0.9mi band
+        assert_eq!(distance_step(3057), 25); // 1.8mi band
+        assert_eq!(distance_step(3058), 26); // 1.9mi band
+        assert_eq!(distance_step(30577), 43); // 18mi band
+        assert_eq!(distance_step(30578), 44); // 19mi band
+        assert_eq!(distance_step(321868), 51); // >150mi band
+        assert_eq!(distance_step(321869), 52); // >200mi
+        assert_eq!(distance_step(u32::MAX), 52);
         // Token and step always agree (shared lookup).
-        for m in [0u32, 7, 8, 152, 153, 321, 322, 1609, 1610, 32186, 32187, 321868, 321869] {
-            assert_eq!(format_distance(m), BAND_TOKENS[distance_step(m) as usize]);
+        for m in [0u32, 1, 2, 7, 8, 152, 153, 321, 322, 1448, 1449, 1609, 1610,
+                  1770, 1771, 3057, 3058, 3218, 3219, 30577, 30578, 32186,
+                  32187, 48280, 48281, 321868, 321869] {
+            let tok = format_distance(m);
+            let band = distance_step(m);
+            if band == 0 {
+                assert_eq!(tok, None);
+            } else {
+                assert_eq!(tok.as_deref(), Some(BAND_TOKENS[band as usize - 1]));
+            }
         }
     }
 
     #[test]
     fn combo_right_aligned_suffix() {
-        // "Lincoln Pl" (10) + 5 spaces + "200ft" (5) = 20 (50 m is in
-        // the 200ft band).
+        // "Lincoln Pl" (10) + 6 spaces + "25ft" (4) = 20 (10 m is in
+        // the [25ft, 50ft) band => lower bound "25ft").
         assert_eq!(
-            format_combo(50, None, Some("Lincoln Pl")),
-            Some("Lincoln Pl     200ft".into())
+            format_combo(10, None, Some("Lincoln Pl")),
+            Some("Lincoln Pl      25ft".into())
         );
-        // Exit label first, same suffix logic: "Ext 30" (6) + 9 spaces + "200ft".
+        // Exit label first, same suffix logic: "Ext 30" (6) + 10 spaces + "25ft".
         assert_eq!(
-            format_combo(50, Some("Exit 30"), None),
-            Some("Ext 30         200ft".into())
+            format_combo(10, Some("Exit 30"), None),
+            Some("Ext 30          25ft".into())
         );
         // Longest token: ">200mi" (6). "Some Street" (11) + 3 spaces + ">200mi".
         assert_eq!(
             format_combo(321869, None, Some("Some Street")),
             Some("Some Street   >200mi".into())
         );
-        // Exit wins over the street name when both are present.
-        // "Ext 12A" (7) + 8 spaces + "200ft" (5) = 20.
+        // Lower-bound display: [1mi, 1.1mi) shows "1mi".
         assert_eq!(
-            format_combo(50, Some("Exit 12A"), Some("I-80 West")),
-            Some("Ext 12A        200ft".into())
+            format_combo(1700, None, Some("Main St")),
+            Some("Main St          1mi".into())
+        );
+        // Exit wins over the street name when both are present.
+        // "Ext 12A" (7) + 9 spaces + "25ft" (4) = 20.
+        assert_eq!(
+            format_combo(10, Some("Exit 12A"), Some("I-80 West")),
+            Some("Ext 12A         25ft".into())
         );
     }
 
     #[test]
     fn combo_truncates_label_one_space() {
-        // 50ft (4): keep 15 of "A Very Long Place" => "A Very Long Pla".
+        // 5ft (3): keep 16 of "A Very Long Place" => "A Very Long Plac".
         assert_eq!(
-            format_combo(10, None, Some("A Very Long Place")),
-            Some("A Very Long Pla 50ft".into())
+            format_combo(2, None, Some("A Very Long Place")),
+            Some("A Very Long Plac 5ft".into())
         );
     }
 
     #[test]
     fn combo_truncation_on_space_trims_and_repads() {
-        // Cut lands on a space: "A B C D E F G  " (15) -> trim -> 13,
-        // gap grows to 3 spaces to keep the 20-char invariant.
+        // Cut lands on a space: "A B C D E F G H " (16) -> trim -> 15,
+        // gap grows to 2 spaces to keep the 20-char invariant.
         assert_eq!(
-            format_combo(10, None, Some("A B C D E F G  H rest")),
-            Some("A B C D E F G   50ft".into())
+            format_combo(2, None, Some("A B C D E F G H  rest")),
+            Some("A B C D E F G H  5ft".into())
         );
     }
 
     #[test]
     fn combo_zero_distance_and_no_label() {
-        // Route start (dist 0): no suffix — keep the plain name.
+        // Band 0 ([0, 5ft), incl. route start): no suffix — plain name.
+        assert_eq!(format_combo(1, Some("Exit 30"), Some("7th Ave")), None);
         assert_eq!(format_combo(0, Some("Exit 30"), Some("7th Ave")), None);
         // No label at all: right-aligned token alone (15 spaces + "500ft").
         assert_eq!(
-            format_combo(152, None, None),
+            format_combo(153, None, None),
             Some(format!("{:>width$}", "500ft", width = HUD_MAX))
         );
         assert_eq!(
-            format_combo(152, None, Some("   ")),
+            format_combo(153, None, Some("   ")),
             Some(format!("{:>width$}", "500ft", width = HUD_MAX))
         );
         // Exact content (not just length): right alignment.
+        // 3219 m is in [2mi, 3mi) => "2mi".
         assert_eq!(
             format_combo(3219, None, None).unwrap(),
-            format!("{:>20}", "3mi")
+            format!("{:>20}", "2mi")
         );
         // Empty/whitespace exit label falls through to the street name.
-        // "Main St" (7) + 8 spaces + "200ft" (5) = 20.
+        // "Main St" (7) + 9 spaces + "25ft" (4) = 20.
         assert_eq!(
-            format_combo(50, Some("  "), Some("Main St")),
-            Some("Main St        200ft".into())
+            format_combo(10, Some("  "), Some("Main St")),
+            Some("Main St         25ft".into())
         );
     }
 

@@ -4,15 +4,17 @@
 //! Single consumer task; owns all route state (single-threaded runtime,
 //! no locking beyond the outbox's own state mutex).
 //!
-//! HUD combo (the project goal, v3): `after_maneuver_road_name` is
+//! HUD combo (the project goal, v4): `after_maneuver_road_name` is
 //! replaced with `"<label> <dist>"` — the street/exit label renders as
 //! usual, the distance appended as a RIGHT-ALIGNED suffix
 //! ("Lincoln Pl     200ft", "Ext 30         200ft"; over the 20-char
 //! cap the label is cut and the distance follows with one space:
 //! "A Very Long Pla 50ft"; see [`crate::nav_combo`]). The displayed
-//! distance is the STEP BAND VALUE (stable between repaints). The
-//! combo refreshes when the distance crosses into a new display step
-//! band (25ft ... >200mi, 43 bands), checked on a 5 s cadence, and
+//! distance is the band's LOWER BOUND (53 bands: 5ft ... 200mi),
+//! stable between repaints; band 0 ([0, 5ft)) has no suffix. The
+//! combo refreshes when the distance crosses into a new band —
+//! checked every 1 s below 2 mi (the dash is live at ~1 s; the HUD
+//! must keep up) and at most every 5 s further out — plus
 //! immediately on every genuine maneuver change.
 //!
 //! Synthetic TX index (the A6's cache identity): the A6 repaints ONLY
@@ -88,8 +90,16 @@ const A6_MAX_CURRENT_ROAD: usize = 6;
 const A6_MAX_DESTINATION: usize = 6;
 const A6_MAX_AFTER_MANEUVER: usize = 20;
 
-/// HUD combo refresh cadence (the user's "distance changes every 5 s").
-const COMBO_REFRESH: Duration = Duration::from_secs(5);
+/// Band-crossing check cadence. The tick itself runs on a PERSISTENT
+/// 1 s interval (recreating a sleep() per loop would be restarted by
+/// every ~1 Hz 0x5201 and starve). Whether the check actually runs is
+/// gated by [`Guidance::tick_due`]: every tick while NEAR (< 2 mi —
+/// the dash is live at ~1 s, the HUD must keep up), at most every
+/// 5 s while far.
+const TICK_NEAR: Duration = Duration::from_secs(1);
+const TICK_FAR: Duration = Duration::from_secs(5);
+/// Near threshold: 2 mi = 3218.688 m; integer meters < 3219 are near.
+const NEAR_LIMIT: u32 = 3219;
 /// A distance sample older than this is stale: no combo, keep street name.
 const DISTANCE_FRESH: Duration = Duration::from_secs(3);
 
@@ -129,8 +139,12 @@ struct Guidance {
     tx_painted: Option<u16>,
     /// Display step band of the last painted combo for the current real
     /// maneuver (None = not painted, or painted without a fresh
-    /// distance). The 5 s tick repaints only on a band crossing.
+    /// distance). The tick repaints only on a band crossing.
     last_step: Option<u32>,
+    /// Timestamp of the last FAR (>= 2 mi) band-crossing check — the
+    /// far gate throttles the 1 s tick to at most one check per
+    /// [`TICK_FAR`] (None = no far check yet this route => due).
+    last_far_tick: Option<Instant>,
 
     last_tx_gen: u32,
     tx_ready: bool,
@@ -154,6 +168,7 @@ impl Guidance {
             tx_index: 0,
             tx_painted: None,
             last_step: None,
+            last_far_tick: None,
             last_tx_gen: 0,
             tx_ready: false,
             last_active_session: None,
@@ -185,6 +200,29 @@ impl Guidance {
             .filter(|d| d.epoch == self.epoch && d.maneuver_index == index && d.at.elapsed() < DISTANCE_FRESH)
     }
 
+    /// The 1 s tick's near/far gate. Returns whether the band-crossing
+    /// check should run on this tick: ALWAYS near (fresh distance
+    /// sample < [`NEAR_LIMIT`] = 2 mi — the dash is live at ~1 s, so the
+    /// HUD must keep up), at most every [`TICK_FAR`] far.
+    fn tick_due(&mut self) -> bool {
+        let near = self
+            .current_index()
+            .and_then(|i| self.fresh_distance(i))
+            .is_some_and(|d| d.meters < NEAR_LIMIT);
+        if near {
+            return true;
+        }
+        let due = matches!(self.last_far_tick, None)
+            || self
+                .last_far_tick
+                .map(|t| t.elapsed() >= TICK_FAR)
+                .unwrap_or(true);
+        if due {
+            self.last_far_tick = Some(Instant::now());
+        }
+        due
+    }
+
     fn clear(&mut self) {
         self.active = false;
         self.last_update = None;
@@ -193,6 +231,7 @@ impl Guidance {
         self.last_combo = None;
         self.tx_painted = None;
         self.last_step = None;
+        self.last_far_tick = None;
         self.last_active_session = None;
         // tx_index is NOT reset: monotonic across routes within the TX
         // session (the A6 may reject any index it has seen).
@@ -218,6 +257,7 @@ impl Guidance {
             self.tx_index = 0;
             self.tx_painted = None;
             self.last_step = None;
+            self.last_far_tick = None;
             self.tx_ready = false;
             return;
         }
@@ -531,10 +571,13 @@ impl Guidance {
 pub fn spawn(mut events: mpsc::UnboundedReceiver<RouteGuidanceEvent>, outbox: Arc<NavOutbox>) {
     tokio::spawn(async move {
         info!(
-            "RG_BRIDGE_START: iPhone->A6 route-guidance bridge live (combo refresh {COMBO_REFRESH:?}, distance freshness {DISTANCE_FRESH:?})"
+            "RG_BRIDGE_START: iPhone->A6 route-guidance bridge live (combo check {TICK_NEAR:?} near / {TICK_FAR:?} far, < {NEAR_LIMIT} m; distance freshness {DISTANCE_FRESH:?})"
         );
         let mut g = Guidance::new();
-        let mut ticker = tokio::time::interval(COMBO_REFRESH);
+        // PERSISTENT 1 s interval: recreating a sleep() per loop would be
+        // restarted by every ~1 Hz 0x5201 and starve. The near/far
+        // gating lives in Guidance::tick_due, not in the timer.
+        let mut ticker = tokio::time::interval(TICK_NEAR);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
@@ -560,7 +603,11 @@ pub fn spawn(mut events: mpsc::UnboundedReceiver<RouteGuidanceEvent>, outbox: Ar
                         break;
                     }
                 },
-                _ = ticker.tick() => g.on_tick(&outbox),
+                _ = ticker.tick() => {
+                    if g.tick_due() {
+                        g.on_tick(&outbox);
+                    }
+                }
             }
         }
     });
@@ -770,10 +817,10 @@ mod tests {
     fn combo_or_plain_prefers_combo_with_fresh_distance() {
         let m = maneuver(0, Some("I-87 North"), Some("Exit 30"));
         // Fresh distance: combo (label first, right-aligned band
-        // token — 3210 m is in the 2mi band).
+        // token — 3210 m is in the [1.9mi, 2mi) bracket => "1.9mi").
         assert_eq!(
             combo_or_plain(&m, Some(3210)),
-            "Ext 30           2mi"
+            "Ext 30         1.9mi"
         );
         // No distance sample: plain street name.
         assert_eq!(combo_or_plain(&m, None), "I-87 North");
@@ -781,7 +828,7 @@ mod tests {
         let m2 = maneuver(0, None, None);
         assert_eq!(
             combo_or_plain(&m2, Some(3210)),
-            format!("{:>width$}", "2mi", width = 20)
+            format!("{:>width$}", "1.9mi", width = 20)
         );
     }
 
@@ -826,14 +873,14 @@ mod tests {
         g.epoch = 1;
 
         // Maneuver 0 "Main St" becomes current at 320 m:
-        // paint tx_index=0 with "Main St        0.2mi" (320 m is in
-        // the 0.2mi band).
+        // paint tx_index=0 with "Main St        500ft" (320 m is in
+        // the [500ft, 0.2mi) bracket => lower bound "500ft").
         g.on_maneuver(maneuver(0, Some("Main St"), None), &outbox);
         g.on_update(update(vec![0], 320), &outbox);
         assert_eq!(
             *sent.lock().unwrap(),
             vec![
-                Sent::Maneuver { index: 0, name: Some("Main St        0.2mi".into()) },
+                Sent::Maneuver { index: 0, name: Some("Main St        500ft".into()) },
                 Sent::Update { cur: Some(0), total: Some(1) },
             ]
         );
@@ -847,7 +894,7 @@ mod tests {
         g.on_update(update(vec![1], 320), &outbox);
         let s = sent.lock().unwrap();
         assert_eq!(s.len(), 4);
-        assert_eq!(s[2], Sent::Maneuver { index: 1, name: Some("Main St        0.2mi".into()) });
+        assert_eq!(s[2], Sent::Maneuver { index: 1, name: Some("Main St        500ft".into()) });
         assert_eq!(s[3], Sent::Update { cur: Some(1), total: Some(1) });
         drop(s);
         assert_eq!(g.tx_painted, Some(1));
@@ -867,7 +914,7 @@ mod tests {
         g.epoch = 1;
 
         g.on_maneuver(maneuver(0, Some("Elm St"), None), &outbox);
-        g.on_update(update(vec![0], 300), &outbox); // band 7 (0.2mi band)
+        g.on_update(update(vec![0], 300), &outbox); // band 8 (500ft band)
         assert_eq!(sent.lock().unwrap().len(), 2);
         assert_eq!(g.last_step, Some(distance_step(300)));
 
@@ -877,15 +924,65 @@ mod tests {
         assert_eq!(sent.lock().unwrap().len(), 2);
         assert_eq!(g.tx_painted, Some(0));
 
-        // Band crossing (140 m < 152.4 = 500ft band): fresh tx_index.
+        // Band crossing (140 m < 152.4 = 400ft band): fresh tx_index.
         g.distance = Some(sample(140, 0, 1));
         g.on_tick(&outbox);
         let s = sent.lock().unwrap();
         assert_eq!(s.len(), 4);
-        assert_eq!(s[2], Sent::Maneuver { index: 1, name: Some("Elm St         500ft".into()) });
+        assert_eq!(s[2], Sent::Maneuver { index: 1, name: Some("Elm St         400ft".into()) });
         assert_eq!(s[3], Sent::Update { cur: Some(1), total: Some(1) });
         drop(s);
         assert_eq!(g.tx_painted, Some(1));
+    }
+
+    #[test]
+    fn band_zero_crossing_repaints_plain_name() {
+        // Crossing into band 0 ([0, 5ft)) REMOVES the suffix — a real
+        // HUD transition (suffix -> plain street name), so it repaints
+        // with a fresh TX index and must NOT be suppressed.
+        let (outbox, sent, _handle) = subscribed_outbox();
+        let mut g = Guidance::new();
+        g.active = true;
+        g.epoch = 1;
+
+        g.on_maneuver(maneuver(0, Some("Elm St"), None), &outbox);
+        g.on_update(update(vec![0], 10), &outbox); // band 2: "25ft"
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        assert_eq!(g.last_step, Some(distance_step(10)));
+
+        // 1 m < 1.524 (5ft): band 0 — the suffix is gone.
+        g.distance = Some(sample(1, 0, 1));
+        g.on_tick(&outbox);
+        let s = sent.lock().unwrap();
+        assert_eq!(s.len(), 4);
+        assert_eq!(s[2], Sent::Maneuver { index: 1, name: Some("Elm St".into()) });
+        assert_eq!(s[3], Sent::Update { cur: Some(1), total: Some(1) });
+        drop(s);
+        assert_eq!(g.tx_painted, Some(1));
+    }
+
+    #[test]
+    fn tick_gate_near_every_far_throttled() {
+        let mut g = Guidance::new();
+        g.active = true;
+        g.epoch = 1;
+        g.last_update = Some(update(vec![0], 5000)); // 5000 m >= 2 mi
+
+        // Far, no far check yet: due (first check), then throttled.
+        g.distance = Some(sample(5000, 0, 1));
+        assert!(g.tick_due());
+        assert!(!g.tick_due());
+
+        // Near (< 2 mi): due on EVERY tick, no throttling.
+        g.distance = Some(sample(1000, 0, 1));
+        assert!(g.tick_due());
+        assert!(g.tick_due());
+
+        // Stale sample (neither near nor fresh) falls back to the far
+        // gate, which is now due again after the prior far check.
+        g.distance = Some(sample(5000, 0, 1));
+        g.distance.as_mut().unwrap().at = Instant::now() - DISTANCE_FRESH - Duration::from_secs(1);
+        assert!(!g.tick_due()); // far gate: throttled within 5 s
     }
 
     #[test]
@@ -911,7 +1008,7 @@ mod tests {
         let s = sent.lock().unwrap();
         assert_eq!(s.len(), 6);
         assert_eq!(s[2], Sent::Update { cur: Some(0), total: Some(7) }); // flush pass-through
-        assert_eq!(s[3], Sent::Maneuver { index: 0, name: Some("Elm St         0.2mi".into()) });
+        assert_eq!(s[3], Sent::Maneuver { index: 0, name: Some("Elm St         500ft".into()) });
         assert_eq!(s[4], Sent::Update { cur: Some(0), total: Some(1) }); // companion
         drop(s);
         assert_eq!(g.tx_painted, Some(0));
