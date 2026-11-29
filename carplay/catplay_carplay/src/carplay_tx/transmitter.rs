@@ -56,7 +56,6 @@ pub struct AirPlayTransmitterBootstrapSession {
     aes_key_encrypted: Option<[u8; 16]>,
     aes_iv: Option<[u8; 16]>,
 
-    wants_pair_setup: bool,
     wants_auth_setup: bool,
     /// Pair before the initial SETUP (see AirPlayTransmitterBootstrap::pair_first).
     pair_first: bool,
@@ -126,17 +125,10 @@ goto SETUP          fail bootstrap
    +--------+--------+
    |                 |
    v ok              v error
-goto /info   +----------------------+
-             | pair-setup already?  |
-             +----------+-----------+
-                        |
-              +---------+---------+
-              |                   |
-              v no                v yes
- set wants_pair_setup=yes   fail bootstrap
-              |
-              v
-        goto pair gate
+goto /info   fail bootstrap
+             (test B: no
+              crypto-upgrade
+              fallback)
 
 +-------------------------+
 | /info                   |
@@ -285,10 +277,6 @@ impl AirPlayTransmitterBootstrapSession {
             auth_setup_task: Default::default(),
             controller_features,
 
-            // Mercedes advertises HK_PAIRING_AND_ENCRYPT, but stores identity in RAM and it's lost when you exit the car.
-            // Try to bypass /pair-setup when possible for faster connection.
-            wants_pair_setup: false,
-
             wants_auth_setup: true,
 
             pair_first,
@@ -319,14 +307,9 @@ impl AirPlayTransmitterBootstrapSession {
     }
 
     fn handle_setup_result(&mut self, resp: BootstrapResult) {
-        if !self.wants_pair_setup
-            && let Err(err) = resp
-        {
-            self.wants_pair_setup = true;
-            warn!("Failed first SETUP, attempting crypto upgrade: {err}");
-            self.start_pair_task();
-            return;
-        }
+        // A/B test B: no silent crypto upgrade — a rejected initial SETUP
+        // terminates the bootstrap so the result is attributable to the
+        // requested cipher mode (et=NONE) rather than a fallback pairing.
         self.send_result(resp);
     }
 
@@ -409,21 +392,43 @@ impl AirPlayTransmitterBootstrapSession {
         let cipher = {
             if let Some(shared_secret) = shared_secret {
                 req.et = None;
+                info!("Initial SETUP cipher: ChaCha (HomeKit shared secret)");
                 AirPlayStreamEncryption::ChaCha { shared_secret }
             } else if let Some(aes_key) = aes_key
                 && let Some(aes_iv) = aes_iv
                 && let Some(aes_key_encrypted) = aes_key_encrypted
             {
-                debug!("MFi-SAP keys: key:{aes_key:02X?} iv:{aes_iv:02X?} key_encrypted:{aes_key_encrypted:02X?}");
+                // Never log raw key material in maintainer-facing traces.
+                info!(
+                    "Initial SETUP cipher: MFI_SAPv1 AES (random key, ekey_len={} eiv_len={})",
+                    aes_key_encrypted.len(),
+                    aes_iv.len()
+                );
                 req.et.replace(AirPlayEncryptionType::MFI_SAPv1);
                 req.ekey.replace(aes_key_encrypted.to_vec().into());
                 req.eiv.replace(aes_iv.to_vec().into());
                 AirPlayStreamEncryption::Aes { key: aes_key, iv: aes_iv }
             } else {
                 req.et.replace(AirPlayEncryptionType::NONE);
+                info!("Initial SETUP cipher: NONE (plaintext, no pairing)");
                 AirPlayStreamEncryption::None
             }
         };
+
+        // Test B evidence: the wire fields of the initial SETUP, as actually sent.
+        let cipher_label = match &cipher {
+            AirPlayStreamEncryption::Unconfigured => "Unconfigured",
+            AirPlayStreamEncryption::Aes { .. } => "AES",
+            AirPlayStreamEncryption::ChaCha { .. } => "ChaCha",
+            AirPlayStreamEncryption::None => "NONE",
+        };
+        info!(
+            "Initial SETUP wire fields: et={:?} cipher={} ekey_present={} eiv_present={}",
+            req.et,
+            cipher_label,
+            req.ekey.is_some(),
+            req.eiv.is_some()
+        );
 
         let resp = client
             .initial_setup(req)
@@ -502,6 +507,9 @@ impl AirPlayTransmitterBootstrapSession {
     }
 
     fn start_pair_task(&mut self) {
+        // Test B invariant: pairing must never start on this branch. If this
+        // line appears in a Test B trace, an unexpected pairing was attempted.
+        info!("Pairing task started (pair_first={})", self.pair_first);
         let client = self.client.as_ref().expect("client missing").clone();
         self.pair_task.reset(move || async move {
             client
@@ -569,6 +577,11 @@ impl EventSink<RtspTransmitterEvent, ()> for AirPlayTransmitterBootstrapSession 
                 }
             }
             RtspTransmitterEvent::Encrypted { shared_secret } => {
+                if !self.pair_first {
+                    // Test B invariant: no pairing was requested, so an
+                    // Encrypted event means pairing happened out of band.
+                    warn!("TEST_B invariant violation: unexpected Encrypted event (pairing occurred despite pair_first=false)");
+                }
                 debug!("Paired - starting SETUP/info flow");
                 self.shared_secret.replace(shared_secret);
                 self.start_setup_task();

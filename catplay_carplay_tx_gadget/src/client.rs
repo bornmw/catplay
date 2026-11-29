@@ -131,10 +131,11 @@ impl CarPlayUsbClientGadget {
             peer_ip,
             controller_features: vec![ControllerFeature::AltScreen, ControllerFeature::ViewAreas],
             remote_homekit_id,
-            // MIB3 accepts an et:NONE SETUP (200 OK) but cannot decrypt the resulting
-            // zero-key stream (blank screen). Pair first so the session uses a real
-            // ChaCha shared secret, exactly like a real iPhone.
-            pair_first: true,
+            // A/B test B (plaintext): no pairing before SETUP, et=NONE.
+            // The auto crypto-upgrade fallback in handle_setup_result is also
+            // disabled on this branch, so a rejected SETUP terminates the test
+            // instead of silently upgrading to HomeKit pairing.
+            pair_first: false,
         };
 
         info!("Wired AirPlay bootstrap: peer={peer_ip:?} homekit_id={remote_homekit_id:?}");
